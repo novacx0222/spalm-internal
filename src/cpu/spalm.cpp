@@ -476,6 +476,44 @@ static void log_candidate_work(
     );
 }
 
+// sparse_output_max_density: whether the estimated density of a call that
+// stays on SS, result entries / (M * N), is at most max_density. The row
+// bound (per R row, min(N, its multiply-adds)) is an upper bound on the
+// entries, so a call under the limit needs no estimate; otherwise the
+// small-budget estimate of candidate_work.h decides (v31: within about 4%).
+template <typename T>
+static bool sparse_output_fits(
+    const int *Ri, const int *Rj, const int M, const ss_matrix<T> &S_ssm,
+    const int N, const int K, const int threads, const double max_density
+) {
+    const auto begin = std::chrono::high_resolution_clock::now();
+    const double cells = (double) M * N;
+    const auto f =
+        candidate_work::count_features(Ri, Rj, M, S_ssm, N, K, threads);
+    double entries = (double) f.row_bound;
+    const char *how = "row bound";
+    if (entries > max_density * cells) {
+        const auto e = candidate_work::estimate_entries(
+            Ri, Rj, M, S_ssm, N, K, f, threads,
+            candidate_work::kEntriesSmallBudget
+        );
+        entries = e.entries;
+        how = e.exact ? "exact" : "estimate";
+    }
+    const bool fits = entries <= max_density * cells;
+    std::cout << "[result-density] entries="
+              << (unsigned long long) std::llround(entries) << " (" << how
+              << ") row_bound=" << f.row_bound << " M*N="
+              << (unsigned long long) cells
+              << " density=" << entries / cells << " max=" << max_density
+              << " -> " << (fits ? "sparse" : "dense") << std::endl;
+    print_time(
+        "[result-density-time]",
+        std::chrono::high_resolution_clock::now() - begin
+    );
+    return fits;
+}
+
 // Accumulates R * S^T into the caller's zero-initialized ret; with
 // options.result_zeroed false, ret holds garbage and every element is written
 // (see cpu_execution_options).
@@ -822,7 +860,16 @@ int spalm_matmul(
                                                             : "all dense";
         if (!request_dense_result(why)) return SPALM_INTERNAL_ERROR;
     } else if (sparse_out && dense_request) {
-        std::cout << "[result-choice] sparse (all SS)" << std::endl;
+        if (options.sparse_output_max_density > 0 &&
+            !sparse_output_fits(
+                Ri, Rj, M, S_ssm, N, K, threads,
+                options.sparse_output_max_density
+            )) {
+            if (!request_dense_result("density above sparse_output_max_density"))
+                return SPALM_INTERNAL_ERROR;
+        } else {
+            std::cout << "[result-choice] sparse (all SS)" << std::endl;
+        }
     }
     if (backend != spalm_dispatch::Backend::Internal) {
         std::cout << "[backend] "
@@ -904,6 +951,7 @@ static constexpr const char *kKnownConfKeys[] = {
     "asl_min_cost_ratio", "asl_max_levels", "r_block_huge_bytes",
     "s_blocks_huge_bytes", "ss_column_block_min_cols",
     "ss_column_block_cache_divisor", "log_candidate_work",
+    "sparse_output_max_density",
     // DuckDB operator (duckdb-spalm)
     "result_base_offset", "result_compact_rows", "result_fresh_mapping",
     "result_huge_pages", "result_parallel_zero", "result_prefault",
@@ -955,6 +1003,7 @@ static void print_conf(
               << o.ss_column_block_cache_divisor
               << " ss_output_page_entries=" << o.ss_output_page_entries
               << " result_zeroed=" << o.result_zeroed
+              << " sparse_output_max_density=" << o.sparse_output_max_density
               << " log_candidate_work=" << o.log_candidate_work << std::endl;
     bool any = false;
     for (int i = 0; i < n; i++) {
@@ -1137,6 +1186,9 @@ static int spalm_impl(
         get_ll("r_block_huge_bytes", options.r_block_huge_bytes);
     options.s_blocks_huge_bytes =
         get_ll("s_blocks_huge_bytes", options.s_blocks_huge_bytes);
+    options.sparse_output_max_density = get_double(
+        "sparse_output_max_density", options.sparse_output_max_density
+    );
     const long long column_block_min_cols =
         get_ll("ss_column_block_min_cols", options.ss_column_block_min_cols);
     const long long column_block_cache_divisor = get_ll(
@@ -1150,6 +1202,12 @@ static int spalm_impl(
     if (options.cost_weight_ss < 0 || options.cost_weight_sd < 0 ||
         options.cost_weight_ds < 0 || options.cost_weight_dd < 0) {
         return invalid("cost_weight_ss/sd/ds/dd must be at least 0");
+    }
+    if (options.sparse_output_max_density < 0 ||
+        options.sparse_output_max_density > 1) {
+        return invalid(
+            "sparse_output_max_density must be 0 (off) or a density up to 1"
+        );
     }
     if (options.auto_sparse_ratio < 0 || options.auto_mkl_dense_ratio < 0) {
         return invalid("auto_sparse_ratio and auto_mkl_dense_ratio must be at least 0");

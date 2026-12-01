@@ -96,6 +96,7 @@ counts as one); anything else, or a value out of range, returns `1`.
 | `s_blocks_huge_bytes` | `2097152` | integer: the S packing blocks of all workers share one huge-page mapping from this total on (never below 2 MiB); `-1` never |
 | `ss_column_block_min_cols` | `256` | integer >= 1: fewest output columns per SS column block (automatic or explicit `ss_column_blocks`) |
 | `ss_column_block_cache_divisor` | `3` | integer >= 1: automatic SS column blocks size each block's part of S^T to the shared cache divided by this |
+| `sparse_output_max_density` | `0` | `spalm_sparse_or_dense()` only, see [Sparse output](#sparse-output): a density from 0 to 1. A call that stays on the SS path returns the caller's dense result instead of row blocks when its estimated result entries exceed this times M·N; `0` never does |
 | `log_candidate_work` | `0` | `1`: diagnostics for comparing whole-call alternatives offline (`include/candidate_work.h`), printed after the MM cost lines; decisions and results do not change. `[candidate-features]`: M, N, K after key compaction, slice length and heights, stored entries per side, `flops` (multiply-adds of the product: the sum over keys of R entries x S entries), `row_bound` (the sum over R rows of min(N, the row's multiply-adds): an upper bound on result entries), slices per side, and slice pairs that share a column. `[candidate-work] <table> bucket\|nnz ss= sd= ds= dd=`: the cost model for the decision table as loaded (`table`, before the whole-call rules), with every pair SS (`all_ss`), and after `set_to_all_dense()` (`all_dense`). `bucket` is the cost model itself (so `table bucket` repeats the MM cost lines); `nnz` uses each density bucket's stored entries instead of its representative count. `[candidate-entries] budget= estimate= exact= draws= rows= long_rows= visits=`: the result entries, twice, with budgets of 2^27 and 2^20 S entries read. Counted exactly when `flops` is at most the budget; otherwise estimated from R rows drawn in proportion to their row bound (standard error at most `row_bound` / (2 sqrt(draws))). A drawn row with more than 8 N multiply-adds (`long_rows`) is estimated from 64 of its result columns, each tested for a key in common with the row. `[candidate-pairs] <table> ss= sd= ds= dd= pack_r= pack_s= bitmaps= r_stride= fixed_alg=`: the slice pairs per kernel, and what the dense path would pack under that table. `[candidate-dense-schedule]`: the R slices the dense path packs (each once) and the S slices (once per R task), with their stored entries, and its (R task, S tile) tasks |
 
 Every call prints one `[conf] ...` line with the effective settings (after
@@ -124,6 +125,15 @@ result. After the dispatch decision:
 - **Dense result:** any other decision (mixed, all dense, an MKL fallback,
   the dense kernels, `FORCE_MKL_DENSE`) calls the callback once, writes the
   dense result there, and returns no handle.
+- **Density limit:** with `sparse_output_max_density` above 0, a call that
+  would return row blocks from the SS path first counts its result entries
+  on the prepared inputs: the row bound (an upper bound, enough when it is
+  under the limit), otherwise the estimate with the small budget of
+  `log_candidate_work`. Above the limit it takes the dense result instead,
+  with the same SS kernel and slice pairs. One `[result-density] entries=
+  (row bound|exact|estimate) row_bound= M*N= density= max= -> sparse|dense`
+  line gives the count, and `[result-density-time]` its time.
+  `FORCE_MKL_SPARSE` and `sparse` are not affected.
 
 A `[result-choice] sparse|dense (<why>)` line says which, and
 `[dense-result-request]` times the callback. A callback that returns null
@@ -143,6 +153,7 @@ stages overlap, so only totals at the same level may be compared or added.
 | `[slice-prepare-total]` | both slice structures |
 | `[mm-select-total]` | cost model over all slice columns |
 | `[candidate-entries-time]`, `[candidate-entries-small-time]` | `log_candidate_work = 1` only: the `[candidate-entries]` counts with budgets 2^27 and 2^20; inside `[candidate-work-time]` |
+| `[result-density-time]` | `sparse_output_max_density` above 0 only: counting the result entries of a call that stays on SS; inside `[mm-total]` |
 | `[candidate-work-time]` | `log_candidate_work = 1` only: all the `[candidate-*]` counts; inside `[mm-total]` |
 | `[sparse-sparse-…]`, `[dense-dense-…]` | kernel stages; `[sparse-sparse-sparse-mm-time]` and `[dense-dense-dense-mm-time]` are the kernel times used by `find_thresholds.py` |
 | `[mm-total]` | cost model + multiplication |

@@ -7,8 +7,10 @@
 //    and products that cancel to 0.
 // 2. The C API through the real wrapper (spalm.cpp): init_method sparse and
 //    FORCE_MKL_SPARSE give the same nonzeros as spalm()'s dense result;
-//    other methods are rejected; the zero-work exits give no blocks. Only
-//    the SIMD kernels, MKL and dynamic loading are scalar test doubles.
+//    spalm_sparse_or_dense() keeps the blocks, or writes the dense result
+//    when sparse_output_max_density asks for it; other methods are
+//    rejected; the zero-work exits give no blocks. Only the SIMD kernels,
+//    MKL and dynamic loading are scalar test doubles.
 //
 // Runs from the repository root (parameters/cpu/*/tile_sizes.txt).
 #include "ss_mat.h"
@@ -507,6 +509,119 @@ void check_api(const char *name, const csr_input &R, const csr_input &S) {
     }
 }
 
+// spalm_sparse_or_dense() with init_method sparse (every slice pair SS):
+// the row blocks, unless sparse_output_max_density is set and the result is
+// denser than it; then the library asks once for the caller's dense result
+// and writes it there, with no handle. The inputs here are small enough for
+// the exact count of the result entries.
+template <typename T> struct dense_provider {
+    std::vector<T> out;
+    int calls = 0;
+};
+
+template <typename T> void *provide_dense(void *ctx) {
+    auto &p = *static_cast<dense_provider<T> *>(ctx);
+    ++p.calls;
+    return p.out.data();
+}
+
+template <typename T>
+int call_sparse_or_dense(const csr_input &R, const csr_input &S,
+                         const std::vector<std::pair<std::string, std::string>>
+                             &options,
+                         dense_provider<T> &provider, void **handle) {
+    std::vector<T> rv(R.val.begin(), R.val.end());
+    std::vector<T> sv(S.val.begin(), S.val.end());
+    std::vector<int> ri = R.ptr, rj = R.col, si = S.ptr, sj = S.col;
+    rv.reserve(1), sv.reserve(1), rj.reserve(1), sj.reserve(1);
+    std::vector<const char *> keys, vals;
+    for (auto &kv : options) {
+        keys.push_back(kv.first.c_str());
+        vals.push_back(kv.second.c_str());
+    }
+    provider.out.assign(size_t(R.rows) * S.rows, T(0));
+    provider.out.reserve(1);
+    silence quiet;
+    return spalm_sparse_or_dense(
+        type_of<T>(), ri.data(), rj.data(), rv.data(), si.data(), sj.data(),
+        sv.data(), R.rows, R.K, S.rows, int(keys.size()), keys.data(),
+        vals.data(), &provide_dense<T>, &provider, handle
+    );
+}
+
+template <typename T>
+void check_sparse_or_dense(const char *name, const csr_input &R,
+                           const csr_input &S) {
+    const auto want =
+        call_dense<T>(R, S, {{"init_method", "sparse"}, {"threads", "2"}});
+    long long nonzeros = 0;
+    for (const T v : want) nonzeros += v != T(0);
+    const double density = double(nonzeros) / (double(R.rows) * S.rows);
+    // limit -> whether the result stays sparse
+    std::vector<std::pair<std::string, bool>> limits = {
+        {"0", true}, {"1", true},
+        {std::to_string(std::min(density * 1.2 + 1e-9, 1.0)), true}};
+    if (density > 0) limits.push_back({std::to_string(density * 0.8), false});
+    for (const auto &[limit, sparse] : limits) {
+        for (const char *threads : {"1", "4"}) {
+            const std::vector<std::pair<std::string, std::string>> o = {
+                {"init_method", "sparse"}, {"threads", threads},
+                {"sparse_output_max_density", limit}};
+            dense_provider<T> provider;
+            void *handle = reinterpret_cast<void *>(1);
+            const int status = call_sparse_or_dense<T>(R, S, o, provider, &handle);
+            const std::string label = std::string("sparse_or_dense ") + name +
+                                      " max_density=" + limit + " threads=" +
+                                      threads + type_name<T>();
+            const char *l = label.c_str();
+            bool ok = status == 0;
+            if (ok && sparse) {
+                ok = handle && provider.calls == 0;
+                if (ok) {
+                    long long count = -1;
+                    const spalm_csr_block *blocks =
+                        spalm_sparse_result_blocks(handle, &count);
+                    spalm_sparse_result copy;
+                    copy.blocks.assign(blocks, blocks + count);
+                    copy.entries = spalm_sparse_result_entries(handle);
+                    std::map<std::pair<int, int>, T> got;
+                    ok = collect(copy, R.rows, S.rows, false, got, l) &&
+                         same_nonzeros(want, R.rows, S.rows, got, l);
+                }
+                spalm_sparse_result_free(handle);
+            } else if (ok) {
+                ok = handle == nullptr && provider.calls == 1;
+                for (size_t i = 0; ok && i < want.size(); ++i) {
+                    ok = std::fabs(double(provider.out[i] - want[i])) <=
+                         1e-4 * (1 + std::fabs(double(want[i])));
+                }
+            }
+            if (!ok) {
+                std::printf("FAIL %s status=%d calls=%d\n", l, status,
+                            provider.calls);
+            }
+            failures += !ok;
+            ++cases;
+        }
+    }
+    // Out of range or not a number
+    for (const char *limit : {"-0.1", "1.5", "dense"}) {
+        dense_provider<T> provider;
+        void *handle = reinterpret_cast<void *>(1);
+        const int status = call_sparse_or_dense<T>(
+            R, S, {{"init_method", "sparse"}, {"sparse_output_max_density", limit}},
+            provider, &handle);
+        const bool ok = status == SPALM_INVALID_ARGUMENT && !handle &&
+                        provider.calls == 0;
+        if (!ok) {
+            std::printf("FAIL sparse_or_dense %s rejects max_density %s: %d\n",
+                        name, limit, status);
+        }
+        failures += !ok;
+        ++cases;
+    }
+}
+
 void check_api_rejects_and_exits() {
     std::mt19937 rng(7);
     const csr_input R = random_csr(9, 30, 0.3, rng);
@@ -759,6 +874,8 @@ int main() {
         check_product<float>(s.name, s.R, s.S);
         check_api<double>(s.name, s.R, s.S);
         check_api<float>(s.name, s.R, s.S);
+        check_sparse_or_dense<double>(s.name, s.R, s.S);
+        check_sparse_or_dense<float>(s.name, s.R, s.S);
     }
     // Both ways of emitting a row ran.
     if (!scanned_total || !listed_total) {
@@ -775,8 +892,8 @@ int main() {
     std::printf("%s: %d sparse output cases (row loop x threads x pages x "
                 "column blocks, emit semantics, page splits, default page "
                 "growth, C API for SS and "
-                "MKL sp2m vs the dense result, rejected methods, zero-work "
-                "exits), %d failed\n",
+                "MKL sp2m vs the dense result, sparse_output_max_density, "
+                "rejected methods, zero-work exits), %d failed\n",
                 failures ? "FAIL" : "PASS", cases, failures);
     return failures ? 1 : 0;
 }

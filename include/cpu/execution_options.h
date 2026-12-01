@@ -93,4 +93,13 @@ struct cpu_execution_options {
     // alternatives offline. Decisions and results do not change; the counts
     // take one pass over each input (key: log_candidate_work, 0 or 1).
     bool log_candidate_work = false;
+
+    // spalm_sparse_or_dense(): a call that stays on the SS path writes the
+    // caller's dense result instead of row blocks when its estimated density,
+    // result entries / (M * N), is above this (key:
+    // sparse_output_max_density; 0: never, the row blocks as before). The
+    // entries are counted from the prepared inputs after the dispatch
+    // decision (candidate_work.h: the row bound, then the small-budget
+    // estimate); the kernel and its slice pairs are the same either way.
+    double sparse_output_max_density = 0;
 };
