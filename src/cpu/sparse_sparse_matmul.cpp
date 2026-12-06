@@ -362,7 +362,8 @@ static void spgemm_rows_sparse_result_vanilla(
                 p0, p1, R_csr.col_idxs, R_csr.vals, s_agg_idxs, first, last,
                 s_vals, acc, contiguous
             );
-        }
+        },
+        options.ss_sorted_rows
     );
     const auto finish_begin = std::chrono::high_resolution_clock::now();
     output->finish(result);
@@ -376,7 +377,9 @@ static void spgemm_rows_sparse_result_vanilla(
               << " page_bytes=" << output->page_bytes()
               << " scanned_rows=" << output->scanned_rows()
               << " listed_rows=" << output->listed_rows()
-              << " huge_page_bytes=" << output->huge_page_bytes() << std::endl;
+              << " huge_page_bytes=" << output->huge_page_bytes()
+              << " sorted_rows=" << options.ss_sorted_rows
+              << " reordered_rows=" << output->reordered_rows() << std::endl;
     result.storage = output;
 }
 

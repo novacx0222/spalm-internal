@@ -951,7 +951,7 @@ static constexpr const char *kKnownConfKeys[] = {
     "asl_min_cost_ratio", "asl_max_levels", "r_block_huge_bytes",
     "s_blocks_huge_bytes", "ss_column_block_min_cols",
     "ss_column_block_cache_divisor", "log_candidate_work",
-    "sparse_output_max_density",
+    "sparse_output_max_density", "ss_sorted_rows",
     // DuckDB operator (duckdb-spalm)
     "result_base_offset", "result_compact_rows", "result_fresh_mapping",
     "result_huge_pages", "result_parallel_zero", "result_prefault",
@@ -1004,6 +1004,7 @@ static void print_conf(
               << " ss_output_page_entries=" << o.ss_output_page_entries
               << " result_zeroed=" << o.result_zeroed
               << " sparse_output_max_density=" << o.sparse_output_max_density
+              << " ss_sorted_rows=" << o.ss_sorted_rows
               << " log_candidate_work=" << o.log_candidate_work << std::endl;
     bool any = false;
     for (int i = 0; i < n; i++) {
@@ -1107,6 +1108,7 @@ static int spalm_impl(
     // An explicit slice_length is used as given.
     options.result_zeroed = get_int("result_zeroed", 1) != 0;
     options.log_candidate_work = get_int("log_candidate_work", 0) != 0;
+    options.ss_sorted_rows = get_int("ss_sorted_rows", 0) != 0;
     options.auto_slice_length = get_str("slice_length", nullptr) == nullptr
                                     ? get_int("auto_slice_length", 1)
                                     : 0;

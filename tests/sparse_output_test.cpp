@@ -118,7 +118,7 @@ transposed<T> transpose(const int *ptr, const int *col, const T *val, int N,
 template <typename T>
 void scalar_ss_product(ss_sparse_output<T> &out, int threads, int M, int N,
                        int K, const int *ptr, const int *col, const T *val,
-                       const transposed<T> &t) {
+                       const transposed<T> &t, bool sorted_rows = false) {
     ss_sparse_product(
         out, threads, M, N, K, ptr, col, t.rows.data(), t.offsets.data(),
         t.blocks > 1 ? t.block_starts.data() : nullptr, t.blocks,
@@ -128,8 +128,22 @@ void scalar_ss_product(ss_sparse_output<T> &out, int threads, int M, int N,
                 for (int q = first[k]; q < last[k]; ++q)
                     acc[t.rows[q]] += val[p] * t.vals[q];
             }
-        }
+        },
+        sorted_rows
     );
+}
+
+// Every row of every block in strictly increasing column order.
+bool rows_sorted(const spalm_sparse_result &r, const char *label) {
+    for (const auto &b : r.blocks)
+        for (int i = 0; i < b.rows; ++i)
+            for (int p = b.starts[i] + 1; p < b.ends[i]; ++p)
+                if (b.cols[p - 1] >= b.cols[p]) {
+                    std::printf("FAIL %s: row %d not in column order\n", label,
+                                b.row_begin + i);
+                    return false;
+                }
+    return true;
 }
 
 template <typename T> const char *type_name() {
@@ -252,7 +266,7 @@ csr_input random_csr(int rows, int K, double density, std::mt19937 &rng,
 }
 
 int failures = 0, cases = 0;
-long long scanned_total = 0, listed_total = 0;
+long long scanned_total = 0, listed_total = 0, reordered_total = 0;
 
 // Part 1: the row loop and pages, direct.
 template <typename T>
@@ -265,25 +279,32 @@ void check_product(const char *name, const csr_input &R, const csr_input &S) {
                                     S.rows, R.K, blocks);
         for (int threads : {1, 3}) {
             for (size_t page : {size_t(0), size_t(64)}) {
+              for (bool sorted : {false, true}) {
                 ss_sparse_output<T> out(page);
                 scalar_ss_product(out, threads, R.rows, S.rows, R.K,
-                                  R.ptr.data(), R.col.data(), rv.data(), t);
+                                  R.ptr.data(), R.col.data(), rv.data(), t,
+                                  sorted);
                 spalm_sparse_result result;
                 out.finish(result);
                 scanned_total += out.scanned_rows();
                 listed_total += out.listed_rows();
+                reordered_total += out.reordered_rows();
                 std::map<std::pair<int, int>, T> got;
                 const std::string label = std::string(name) + " blocks=" +
                                           std::to_string(blocks) + " threads=" +
                                           std::to_string(threads) + " page=" +
                                           std::to_string(page) +
+                                          (sorted ? " sorted" : "") +
                                           type_name<T>();
                 const char *l = label.c_str();
                 const bool ok =
                     collect(result, R.rows, S.rows, false, got, l) &&
-                    same_nonzeros(want, R.rows, S.rows, got, l);
+                    same_nonzeros(want, R.rows, S.rows, got, l) &&
+                    (!sorted || rows_sorted(result, l)) &&
+                    (sorted || out.reordered_rows() == 0);
                 failures += !ok;
                 ++cases;
+              }
             }
         }
     }
@@ -878,9 +899,10 @@ int main() {
         check_sparse_or_dense<float>(s.name, s.R, s.S);
     }
     // Both ways of emitting a row ran.
-    if (!scanned_total || !listed_total) {
-        std::printf("FAIL rows scanned %lld, listed %lld\n", scanned_total,
-                    listed_total);
+    // Both ways of emitting a row ran, and sorted_rows reordered some rows.
+    if (!scanned_total || !listed_total || !reordered_total) {
+        std::printf("FAIL rows scanned %lld, listed %lld, reordered %lld\n",
+                    scanned_total, listed_total, reordered_total);
         ++failures;
     }
     ++cases;

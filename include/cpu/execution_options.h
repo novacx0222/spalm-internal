@@ -41,6 +41,12 @@ struct cpu_execution_options {
     // 0 = pages growing from 64 Ki to 4 Mi entries. Small fixed pages are
     // for tests (key: ss_output_page_entries).
     long long ss_output_page_entries = 0;
+    // SS with sparse output: every row's entries in column order. Rows the
+    // kernel emits by scanning the row buffer already are; the others (the
+    // listed columns, in S^T list order) are sorted after they are written.
+    // For a result that another SPALM call reads next: its CSR build then
+    // only checks the rows (key: ss_sorted_rows, default 0).
+    bool ss_sorted_rows = false;
 
     // Tunables below default to the constants they replace, so a call
     // without these keys behaves exactly as before. spalm_impl() validates

@@ -53,6 +53,7 @@ public:
     void end_row() {
         row_ptrs_.push_back(static_cast<int>(used_ - base_));
         ++row_;
+        row_first_ = used_;
     }
     void end_block() { close(); }
 
@@ -71,9 +72,59 @@ public:
     T *vals_end() { return vals_ + used_; }
     void advance(size_t n) { used_ += n; }
 
+    // Rows in column order (ss_sorted_rows): sort_row() after a listed row,
+    // reserve_row() before it, and a row that a full page splits is sorted
+    // up to the split.
+    void set_sorted(bool sorted) { sorted_ = sorted; }
+
+    // Before a row of at most n entries: starts a new page now if the row
+    // would not fit into this one but fits into the next, so that it is not
+    // split over two blocks. A row longer than the next page is split.
+    void reserve_row(size_t n) {
+        if (capacity_ - used_ >= n || n > next_capacity()) return;
+        next_page();
+    }
+
+    // Sorts the current row's entries in the current page by column (the
+    // columns of a row are distinct). Rows already in order are only
+    // checked.
+    void sort_row() {
+        int *c = cols_ + row_first_;
+        T *v = vals_ + row_first_;
+        const size_t n = used_ - row_first_;
+        size_t i = 1;
+        while (i < n && c[i - 1] < c[i]) ++i;
+        if (i >= n) return;
+        ++reordered_rows;
+        if (n <= 32) {
+            for (size_t k = i; k < n; ++k) {
+                const int ck = c[k];
+                const T vk = v[k];
+                size_t j = k;
+                for (; j > 0 && c[j - 1] > ck; --j) {
+                    c[j] = c[j - 1];
+                    v[j] = v[j - 1];
+                }
+                c[j] = ck;
+                v[j] = vk;
+            }
+            return;
+        }
+        scratch_.resize(n);
+        for (size_t k = 0; k < n; ++k) scratch_[k] = {c[k], v[k]};
+        std::sort(
+            scratch_.begin(), scratch_.end(),
+            [](const auto &a, const auto &b) { return a.first < b.first; }
+        );
+        for (size_t k = 0; k < n; ++k) {
+            c[k] = scratch_[k].first;
+            v[k] = scratch_[k].second;
+        }
+    }
+
     // Rows emitted by scanning the whole buffer range / by revisiting the
-    // listed columns.
-    long long scanned_rows = 0, listed_rows = 0;
+    // listed columns; rows that sort_row() had to reorder.
+    long long scanned_rows = 0, listed_rows = 0, reordered_rows = 0;
 
     // Default pages: kFirstPage entries, doubling up to kMaxPage.
     static constexpr size_t kFirstPage = size_t(1) << 16;
@@ -101,6 +152,7 @@ private:
     void open(int row) {
         row_begin_ = row_ = row;
         base_ = used_;
+        row_first_ = used_;
         ptr_ = row_ptrs_.size();
         row_ptrs_.push_back(0);
     }
@@ -120,17 +172,20 @@ private:
     // The page is full in the middle of row row_: the block ends with that
     // row's entries so far, and a new block in a new page continues it.
     void next_page() {
+        if (sorted_) sort_row();
         row_ptrs_.push_back(static_cast<int>(used_ - base_));
         close();
         add_page();
         open(row_);
     }
+    size_t next_capacity() const {
+        return fixed_page_ ? fixed_page_
+               : pages_.empty()
+                   ? kFirstPage
+                   : std::min(kMaxPage, pages_.back().capacity * 2);
+    }
     void add_page() {
-        const size_t cap =
-            fixed_page_ ? fixed_page_
-            : pages_.empty()
-                ? kFirstPage
-                : std::min(kMaxPage, pages_.back().capacity * 2);
+        const size_t cap = next_capacity();
         const bool huge = cap >= kHugePage;
         page p{
             spalm_huge::make_for_overwrite<int>(cap, huge),
@@ -145,16 +200,19 @@ private:
 
     size_t fixed_page_;
     int N_;
+    bool sorted_ = false;
     std::unique_ptr<T[]> acc_;
+    std::vector<std::pair<int, T>> scratch_;
     std::vector<page> pages_;
     std::vector<int> row_ptrs_;
     std::vector<pending> blocks_;
     int *cols_ = nullptr;
     T *vals_ = nullptr;
     size_t capacity_ = 0, used_ = 0;
-    // Current block: first row, current row, page offset, row_ptrs_ index.
+    // Current block: first row, current row, page offset, row_ptrs_ index;
+    // page offset of the current row's first entry in this page.
     int row_begin_ = 0, row_ = 0;
-    size_t base_ = 0, ptr_ = 0;
+    size_t base_ = 0, ptr_ = 0, row_first_ = 0;
 };
 
 // All threads' outputs; owns the pages the result's blocks point into.
@@ -205,6 +263,11 @@ public:
     long long listed_rows() const {
         long long n = 0;
         for (const auto &t : threads_) n += t.listed_rows;
+        return n;
+    }
+    long long reordered_rows() const {
+        long long n = 0;
+        for (const auto &t : threads_) n += t.reordered_rows;
         return n;
     }
     size_t pages() const {
@@ -315,12 +378,15 @@ inline void ss_emit_range(ss_row_output<T> &out, T *acc, int lo, int hi) {
 //
 // A row is emitted by revisiting its listed columns, or, when it lists at
 // least a quarter of the block's columns, by scanning the block's range.
+// With sorted_rows the listed columns are then sorted (scanned rows are in
+// column order already), so each row of each block is in column order.
 // Allocation failures inside the parallel region are rethrown after it.
 template <typename T, typename Kernel>
 void ss_sparse_product(
     ss_sparse_output<T> &out, int threads, int M, int N, int K,
     const int *row_ptrs, const int *keys, const int *Sa, const int *offsets,
-    const int *block_starts, int blocks, Kernel kernel
+    const int *block_starts, int blocks, Kernel kernel,
+    bool sorted_rows = false
 ) {
     const bool blocked = block_starts && blocks > 1;
     const int column_blocks = blocked ? blocks : 1;
@@ -331,6 +397,7 @@ void ss_sparse_product(
 #pragma omp parallel num_threads(threads)
     {
         ss_row_output<T> &rows = out.local(omp_get_thread_num());
+        rows.set_sorted(sorted_rows);
         T *acc = nullptr;
         try {
             acc = rows.row_buffer();
@@ -360,9 +427,14 @@ void ss_sparse_product(
                             ss_emit_range(rows, acc, lo, hi);
                             ++rows.scanned_rows;
                         } else {
+                            if (sorted_rows)
+                                rows.reserve_row(static_cast<size_t>(
+                                    std::min<long long>(listed, hi - lo)
+                                ));
                             ss_emit_listed(
                                 rows, acc, keys + p0, p1 - p0, Sa, first, last
                             );
+                            if (sorted_rows) rows.sort_row();
                             ++rows.listed_rows;
                         }
                         rows.end_row();
